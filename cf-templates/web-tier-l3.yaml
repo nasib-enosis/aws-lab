@@ -1,0 +1,189 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Lab 1 web tier, layer 3: adds the Application Load Balancer in front of the Auto Scaling group"
+
+# Layer 3 is a full template: everything from web-tier-l2.yaml plus the load balancer.
+# Deploy it over the same stack as an UPDATE. Preview first with --no-execute-changeset.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the lab (use the default VPC in the region)
+
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Two or more subnets in different Availability Zones
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: SSM parameter that points at the latest Amazon Linux 2023 AMI
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+    Description: Instance size (x86 only, to match the AMI)
+
+Resources:
+  # ---- Layer 1: security groups -------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "lab alb: HTTP from the internet"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: lab-alb-sg
+
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "lab web: HTTP only from the ALB security group"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Tags:
+        - Key: Name
+          Value: lab-web-sg
+
+  # ---- Layer 2: instance role, launch template, Auto Scaling group --------------
+  WebInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  WebInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref WebInstanceRole
+
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${AWS::StackName}-web"
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        SecurityGroupIds:
+          - !Ref WebSecurityGroup
+        IamInstanceProfile:
+          Arn: !GetAtt WebInstanceProfile.Arn
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            dnf install -y httpd
+            systemctl enable --now httpd
+            TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+            echo "<h1>${AWS::StackName}</h1><p>Instance: $INSTANCE_ID</p><p>AZ: $AZ</p>" > /var/www/html/index.html
+
+  # ---- Layer 3: load balancer ---------------------------------------------------
+  # The ALB is internet facing and sits in the ALB security group.
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${AWS::StackName}-alb"
+      Type: application
+      Scheme: internet-facing
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+      Subnets: !Ref SubnetIds
+
+  # The target group is the pool of instances plus the health check that decides
+  # which of them may receive traffic. A target needs 2 passes to become healthy and
+  # 2 failures to become unhealthy, checked every 15 seconds.
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      # Shorter connection draining keeps the lab quick. The default is 300 seconds.
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  # The listener accepts traffic on port 80 and forwards it to the target group.
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # The Auto Scaling group now registers its instances in the target group, and
+  # HealthCheckType ELB makes it replace any instance the ALB marks unhealthy.
+  # DependsOn is needed here: nothing in this resource references the Listener, but
+  # the target group must be attached to a load balancer before the group can use it.
+  WebAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: Listener
+    Properties:
+      AutoScalingGroupName: !Sub "${AWS::StackName}-web-asg"
+      MinSize: "2"
+      MaxSize: "3"
+      DesiredCapacity: "2"
+      VPCZoneIdentifier: !Ref SubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebLaunchTemplate
+        Version: !GetAtt WebLaunchTemplate.LatestVersionNumber
+      TargetGroupARNs:
+        - !Ref TargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 120
+      Tags:
+        - Key: Name
+          Value: lab-web
+          PropagateAtLaunch: true
+
+Outputs:
+  AlbSecurityGroupId:
+    Description: ID of the ALB security group
+    Value: !Ref AlbSecurityGroup
+  WebSecurityGroupId:
+    Description: ID of the web tier security group
+    Value: !Ref WebSecurityGroup
+  AutoScalingGroupName:
+    Description: Name of the Auto Scaling group
+    Value: !Ref WebAutoScalingGroup
+  LaunchTemplateId:
+    Description: ID of the launch template
+    Value: !Ref WebLaunchTemplate
+  AlbDnsName:
+    Description: DNS name of the load balancer
+    Value: !GetAtt LoadBalancer.DNSName
+  AppUrl:
+    Description: Open this in a browser and refresh to see the instance change
+    Value: !Sub "http://${LoadBalancer.DNSName}"

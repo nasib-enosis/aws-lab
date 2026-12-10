@@ -1,0 +1,49 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Lab 1 web tier, layer 1: security groups only"
+
+# Parameters are inputs you supply at deploy time, so the template is reusable.
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the lab (use the default VPC in the region)
+
+# Resources is the only required section. Each entry becomes a real AWS object.
+Resources:
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "lab alb: HTTP from the internet"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: lab-alb-sg
+
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "lab web: HTTP only from the ALB security group"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          # !Ref on a security group returns its group ID. Using it here also tells
+          # CloudFormation to create the ALB group first (an implicit dependency).
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Tags:
+        - Key: Name
+          Value: lab-web-sg
+
+# Outputs show values after deploy and can be exported to other stacks.
+Outputs:
+  AlbSecurityGroupId:
+    Description: ID of the ALB security group
+    Value: !Ref AlbSecurityGroup
+  WebSecurityGroupId:
+    Description: ID of the web tier security group
+    Value: !Ref WebSecurityGroup
