@@ -168,6 +168,21 @@ Resources:
           Value: lab-web
           PropagateAtLaunch: true
 
+  # Target tracking: the group adds or removes instances to keep the average CPU of
+  # all its instances near 50%, staying between MinSize and MaxSize. AWS creates and
+  # manages the CloudWatch alarms for it.
+  WebCpuScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      # Seconds before a new instance's CPU counts, so boot activity is ignored.
+      EstimatedInstanceWarmup: 120
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 50
+
 Outputs:
   AlbSecurityGroupId:
     Description: ID of the ALB security group
