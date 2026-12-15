@@ -1,10 +1,11 @@
 #!/bin/bash
 # Helper for the web tier lab stack. Run it with bash from the labs folder.
 #
-#   bash lab-stack.sh up 1|2|3|4     deploy or update the stack to that layer
-#   bash lab-stack.sh down 1|2|3     roll back to a lower layer (removes the resources of the layers above it)
+#   bash lab-stack.sh up 1|2|3|4|5   deploy or update the stack to that layer
+#   bash lab-stack.sh down 1|2|3|4   roll back to a lower layer (removes the resources of the layers above it)
 #   bash lab-stack.sh destroy        delete the whole stack and everything in it
 #   bash lab-stack.sh status         show the stack status and its resources
+#   bash lab-stack.sh outputs        show the stack outputs (IDs, URLs)
 #
 # Why "down" works: CloudFormation compares the template you deploy with what the stack
 # holds. Deploy a lower layer and every resource missing from it is deleted.
@@ -23,7 +24,8 @@ template_for() {
     2) echo web-tier-l2.yaml ;;
     3) echo web-tier-l3.yaml ;;
     4) echo web-tier-l4.yaml ;;
-    *) echo "layer must be 1, 2, 3 or 4" >&2; exit 1 ;;
+    5) echo web-tier-l5.yaml ;;
+    *) echo "layer must be 1, 2, 3, 4 or 5" >&2; exit 1 ;;
   esac
 }
 
@@ -55,12 +57,12 @@ deploy_layer() {
 
 case "${1:-}" in
   up)
-    deploy_layer "${2:?usage: up 1|2|3|4}"
+    deploy_layer "${2:?usage: up 1|2|3|4|5}"
     ;;
   down)
-    layer="${2:?usage: down 1|2|3}"
-    if [ "$layer" = "4" ]; then
-      echo "Layer 4 is the top layer. Use: down 3 to remove it." >&2
+    layer="${2:?usage: down 1|2|3|4}"
+    if [ "$layer" = "5" ]; then
+      echo "Layer 5 is the top layer. Use: down 4 to remove it." >&2
       exit 1
     fi
     confirm "This rolls the stack back to layer $layer and DELETES the resources of every layer above it."
@@ -80,8 +82,14 @@ case "${1:-}" in
       --query "StackResourceSummaries[].[LogicalResourceId,ResourceType,ResourceStatus]" \
       --output table --profile "$PROFILE" --region "$REGION"
     ;;
+  outputs)
+    # deploy never prints Outputs, so read them from the stack itself.
+    aws cloudformation describe-stacks --stack-name "$STACK" \
+      --query "Stacks[0].Outputs[].[OutputKey,OutputValue]" \
+      --output table --profile "$PROFILE" --region "$REGION"
+    ;;
   *)
-    echo "usage: bash lab-stack.sh up 1|2|3|4 | down 1|2|3 | destroy | status" >&2
+    echo "usage: bash lab-stack.sh up 1|2|3|4|5 | down 1|2|3|4 | destroy | status | outputs" >&2
     exit 1
     ;;
 esac
