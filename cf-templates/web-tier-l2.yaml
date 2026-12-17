@@ -1,18 +1,11 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: "Lab 1 web tier, layer 2: security groups, launch template and Auto Scaling group"
+Description: "Lab 1 web tier, layer 2: default VPC lookup, security groups, launch template (Cinc policy) and Auto Scaling group"
 
 # Layer 2 is a full template: everything from web-tier.yaml plus the new resources.
 # Deploying it over the existing stack is an UPDATE, so CloudFormation only adds what is new.
 
 Parameters:
-  VpcId:
-    Type: AWS::EC2::VPC::Id
-    Description: VPC for the lab (use the default VPC in the region)
-
-  # A list parameter: pass several subnet IDs separated by commas.
-  SubnetIds:
-    Type: List<AWS::EC2::Subnet::Id>
-    Description: Two or more subnets in different Availability Zones
+  # VpcId and SubnetIds are gone: the DefaultNetwork custom resource below looks them up.
 
   # This type reads the value from SSM Parameter Store at deploy time, so the AMI is
   # always the latest Amazon Linux 2023 instead of a hard-coded ID that goes stale.
@@ -30,13 +23,98 @@ Parameters:
       - t3.small
     Description: Instance size (x86 only, to match the AMI)
 
+  # Where the instances download the Cinc (Chef) policy archive from. lab-stack.sh
+  # creates the bucket, uploads chef/dist/web-<revision>.tgz and passes both values.
+  ChefBucket:
+    Type: String
+    Description: S3 bucket that holds the policy archive
+  ChefArchiveKey:
+    Type: String
+    Description: S3 key of the policy archive (policies/web-<revision>.tgz)
+
 Resources:
+  # ---- Default VPC lookup (custom resource) --------------------------------------
+  # CloudFormation cannot look up the default VPC by itself. A custom resource hands
+  # that job to a Lambda function: CloudFormation calls it on create/update/delete
+  # and reads back the values it returns (here VpcId and SubnetIds).
+
+  # The role the Lambda runs as. The sandbox only lets a role named exactly
+  # lambda_execution_role be given to Lambda, so the name is fixed. A fixed name
+  # needs --capabilities CAPABILITY_NAMED_IAM. Only managed policies are used,
+  # because the sandbox denies inline role policies.
+  LookupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: lambda_execution_role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AmazonEC2ReadOnlyAccess
+
+  # Code given inline (ZipFile) can import cfnresponse, a helper AWS provides that
+  # sends the result back to CloudFormation. If the function never answers,
+  # the stack waits about an hour, so every path must call cfnresponse.send.
+  LookupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt LookupRole.Arn
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+
+          def handler(event, context):
+              try:
+                  if event["RequestType"] == "Delete":
+                      # Nothing was created, so there is nothing to delete.
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                      return
+                  ec2 = boto3.client("ec2")
+                  vpcs = ec2.describe_vpcs(
+                      Filters=[{"Name": "is-default", "Values": ["true"]}])["Vpcs"]
+                  if not vpcs:
+                      raise Exception("This region has no default VPC")
+                  vpc_id = vpcs[0]["VpcId"]
+                  # Default subnets are one per AZ, so 2 of them are in 2 AZs.
+                  # Sorting by AZ makes every run pick the same 2.
+                  subnets = ec2.describe_subnets(Filters=[
+                      {"Name": "vpc-id", "Values": [vpc_id]},
+                      {"Name": "default-for-az", "Values": ["true"]},
+                  ])["Subnets"]
+                  subnets.sort(key=lambda s: s["AvailabilityZone"])
+                  if len(subnets) < 2:
+                      raise Exception("The default VPC has fewer than 2 default subnets")
+                  data = {
+                      "VpcId": vpc_id,
+                      "SubnetIds": [s["SubnetId"] for s in subnets[:2]],
+                  }
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, data, vpc_id)
+              except Exception as e:
+                  print(e)
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, reason=str(e))
+
+  # The custom resource itself. ServiceToken says which function handles it.
+  # Its results are read with !GetAtt DefaultNetwork.VpcId / .SubnetIds.
+  DefaultNetwork:
+    Type: Custom::DefaultNetwork
+    Properties:
+      ServiceToken: !GetAtt LookupFunction.Arn
+
   # ---- Layer 1: security groups -------------------------------------------------
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupDescription: "lab alb: HTTP from the internet"
-      VpcId: !Ref VpcId
+      VpcId: !GetAtt DefaultNetwork.VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
@@ -50,7 +128,7 @@ Resources:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupDescription: "lab web: HTTP only from the ALB security group"
-      VpcId: !Ref VpcId
+      VpcId: !GetAtt DefaultNetwork.VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
@@ -75,6 +153,10 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        # Lets the instance download the policy archive from S3. (A policy limited to
+        # the one bucket would be tighter, but that needs an inline policy, which the
+        # sandbox denies.)
+        - arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
 
   # EC2 attaches a role through an instance profile, which wraps the role.
   WebInstanceProfile:
@@ -99,29 +181,52 @@ Resources:
         MetadataOptions:
           HttpEndpoint: enabled
           HttpTokens: required
-        # User data runs once at first boot. Fn::Base64 encodes it as EC2 requires, and
-        # !Sub fills in ${AWS::StackName}. Plain $VAR is bash and is left alone by !Sub.
+        # User data runs once, at an instance's first boot. Fn::Base64 encodes it as EC2
+        # requires. !Sub fills in ${AWS::...} and ${ChefBucket}-style names; plain $VAR
+        # is bash and is left alone. Output goes to /var/log/cloud-init-output.log.
+        #
+        # Steps: install the Cinc client, download and unpack the policy archive, run it,
+        # then tell CloudFormation whether it worked (cfn-signal). The Auto Scaling
+        # group's CreationPolicy waits for those signals.
         UserData:
           Fn::Base64: !Sub |
             #!/bin/bash
-            dnf install -y httpd
-            systemctl enable --now httpd
-            TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
-            INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
-            AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
-            echo "<h1>${AWS::StackName}</h1><p>Instance: $INSTANCE_ID</p><p>AZ: $AZ</p>" > /var/www/html/index.html
+            dnf install -y aws-cfn-bootstrap
+
+            configure() {
+              # Install Cinc Client 18 (the free build of Chef Infra Client).
+              curl -fsSL https://omnitruck.cinc.sh/install.sh | bash -s -- -v 18 || return 1
+              # The hint file tells Ohai it runs on EC2, so it collects node['ec2'] facts.
+              mkdir -p /etc/cinc/ohai/hints && echo '{}' > /etc/cinc/ohai/hints/ec2.json
+              aws s3 cp "s3://${ChefBucket}/${ChefArchiveKey}" /tmp/policy.tgz --region ${AWS::Region} || return 1
+              mkdir -p /opt/chef-policy && tar -xzf /tmp/policy.tgz -C /opt/chef-policy || return 1
+              # -z = local mode: no Chef server. The archive's .cinc/config.rb points
+              # cinc-client at the policy inside it.
+              cd /opt/chef-policy && cinc-client -z
+            }
+
+            configure
+            # $? is the exit code of configure: 0 = success, anything else = failure.
+            /opt/aws/bin/cfn-signal -e $? --stack ${AWS::StackName} --resource WebAutoScalingGroup --region ${AWS::Region}
 
   # The Auto Scaling group keeps the desired number of instances running, spread over
   # the subnets (Availability Zones) you pass in. There is no load balancer yet, so
   # health is judged by EC2 status checks only.
+  # CreationPolicy: on create, CloudFormation waits for 2 success signals (one per
+  # instance, sent at the end of the user data) before marking this resource complete.
+  # A failure signal, or no signals within 15 minutes, fails the stack.
   WebAutoScalingGroup:
     Type: AWS::AutoScaling::AutoScalingGroup
+    CreationPolicy:
+      ResourceSignal:
+        Count: 2
+        Timeout: PT15M
     Properties:
       AutoScalingGroupName: !Sub "${AWS::StackName}-web-asg"
       MinSize: "2"
       MaxSize: "3"
       DesiredCapacity: "2"
-      VPCZoneIdentifier: !Ref SubnetIds
+      VPCZoneIdentifier: !GetAtt DefaultNetwork.SubnetIds
       LaunchTemplate:
         LaunchTemplateId: !Ref WebLaunchTemplate
         Version: !GetAtt WebLaunchTemplate.LatestVersionNumber
@@ -133,6 +238,12 @@ Resources:
           PropagateAtLaunch: true
 
 Outputs:
+  VpcId:
+    Description: Default VPC found by the lookup
+    Value: !GetAtt DefaultNetwork.VpcId
+  SubnetIds:
+    Description: The 2 default subnets (different AZs) found by the lookup
+    Value: !Join [",", !GetAtt DefaultNetwork.SubnetIds]
   AlbSecurityGroupId:
     Description: ID of the ALB security group
     Value: !Ref AlbSecurityGroup

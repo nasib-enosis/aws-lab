@@ -1,0 +1,44 @@
+{
+  "revision_id": "6585753c7aa4660523f08cdae4d75e0a7018d3ddb693743469e85ff7aa9dc262",
+  "name": "web",
+  "run_list": [
+    "recipe[web::default]"
+  ],
+  "included_policy_locks": [
+
+  ],
+  "cookbook_locks": {
+    "web": {
+      "version": "0.1.0",
+      "identifier": "8f85a623c94026d5b1f7e509d57bddb470b0ba69",
+      "dotted_decimal_identifier": "40397870281080870.60149848297035131.243767054482025",
+      "source": "../cookbooks/web",
+      "cache_key": null,
+      "scm_info": null,
+      "source_options": {
+        "path": "../cookbooks/web"
+      }
+    }
+  },
+  "default_attributes": {
+    "web": {
+      "message": "Configured by Cinc (Chef) from a Policyfile"
+    }
+  },
+  "override_attributes": {
+
+  },
+  "solution_dependencies": {
+    "Policyfile": [
+      [
+        "web",
+        ">= 0.0.0"
+      ]
+    ],
+    "dependencies": {
+      "web (0.1.0)": [
+
+      ]
+    }
+  }
+}
