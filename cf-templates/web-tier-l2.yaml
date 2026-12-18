@@ -194,8 +194,14 @@ Resources:
             dnf install -y aws-cfn-bootstrap
 
             configure() {
-              # Install Cinc Client 18 (the free build of Chef Infra Client).
-              curl -fsSL https://omnitruck.cinc.sh/install.sh | bash -s -- -v 18 || return 1
+              # Install Cinc Client 18 (the free build of Chef Infra Client). Retried, because
+              # at first boot another process can hold the package manager's lock for a moment.
+              for attempt in 1 2 3 4 5; do
+                curl -fsSL https://omnitruck.cinc.sh/install.sh | bash -s -- -v 18 && break
+                echo "Cinc install attempt $attempt failed, retrying in 15 seconds"
+                sleep 15
+              done
+              command -v cinc-client >/dev/null || return 1
               # The hint file tells Ohai it runs on EC2, so it collects node['ec2'] facts.
               mkdir -p /etc/cinc/ohai/hints && echo '{}' > /etc/cinc/ohai/hints/ec2.json
               aws s3 cp "s3://${ChefBucket}/${ChefArchiveKey}" /tmp/policy.tgz --region ${AWS::Region} || return 1
