@@ -1,0 +1,13 @@
+<%# Nginx shows this page when Apache doesn't answer (502/503/504), instead of its own error page. -%>
+<!DOCTYPE html>
+<html>
+<head>
+<title>Back soon</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<h1>Back soon</h1>
+<p>The site is being worked on. Please try again in a few minutes.</p>
+<p>(<%= @instance_id %>)</p>
+</body>
+</html>

@@ -2,7 +2,7 @@ name 'web'
 maintainer 'The Authors'
 maintainer_email 'you@example.com'
 license 'All Rights Reserved'
-description 'Installs Apache and writes the lab web page'
+description 'Installs Nginx in front of Apache and writes the lab pages'
 version '0.1.0'
 chef_version '>= 16.0'
 

@@ -1,5 +1,5 @@
 {
-  "revision_id": "e8608f7eb728c8d37ad842aa1a85fd51e4deca9f6d9e63649ad86ee5fde284c0",
+  "revision_id": "db7a0517d2243a0cd7e0c38e7d92e35b412605db2669364b567d4667bfe6ec30",
   "name": "web",
   "run_list": [
     "recipe[web::default]"
@@ -10,8 +10,8 @@
   "cookbook_locks": {
     "web": {
       "version": "0.1.0",
-      "identifier": "1826783ffdd9672b7598c8c121a3974028521a58",
-      "dotted_decimal_identifier": "6797697352587623.12232723062137251.166301810170456",
+      "identifier": "f2d1fd68a880bc644a87ed269cae6b6225c00e5d",
+      "dotted_decimal_identifier": "68347830676783292.28229445330836654.118069284310621",
       "source": "../cookbooks/web",
       "cache_key": null,
       "scm_info": null,
@@ -22,7 +22,16 @@
   },
   "default_attributes": {
     "web": {
-      "message": "Configured by Cinc (Chef) from a Policyfile"
+      "message": "Nginx in front of Apache, configured by Cinc",
+      "version": "3",
+      "redirects": {
+        "/old-page": "/",
+        "/old-api-info": "/api/info",
+        "/old-blog": "/"
+      },
+      "gone": [
+        "/removed-page"
+      ]
     }
   },
   "override_attributes": {

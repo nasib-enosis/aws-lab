@@ -1,4 +1,19 @@
 <%# ERB template: each output tag below is replaced with a value when Cinc writes the file. -%>
+<%# The comment-like lines in the page body are Apache SSI tags: Apache fills them in per request. -%>
+<%# Nginx caches this page for 10 seconds: on a cache HIT the IP and request ID shown are -%>
+<%# those of the request that filled the cache (the X-Request-ID header is always new). -%>
+<!DOCTYPE html>
+<html>
+<head>
+<title>Lab 3</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
 <h1><%= @message %></h1>
 <p>Instance: <%= @instance_id %></p>
 <p>AZ: <%= @az %></p>
+<p>Config version: <%= @version %></p>
+<p>Your IP, as passed on by Nginx: <!--#echo var="HTTP_X_REAL_IP" --></p>
+<p>Request ID: <!--#echo var="HTTP_X_REQUEST_ID" --></p>
+</body>
+</html>

@@ -17,4 +17,18 @@ cookbook 'web', path: '../cookbooks/web'
 
 # Attribute values set by the policy. They override the cookbook's defaults
 # (cookbooks/web/attributes/default.rb), so one cookbook can serve several policies.
-default['web']['message'] = 'Configured by Cinc (Chef) from a Policyfile'
+default['web']['message'] = 'Nginx in front of Apache, configured by Cinc'
+
+# Bump this with every change you push to the servers. The page and /api/info show it.
+default['web']['version'] = '3'
+
+# Nginx rules. To add one: add a line, bump the version above, run "bash lab-stack.sh apply".
+# Cinc rewrites the Nginx config and reloads Nginx only; Apache is not touched.
+default['web']['redirects'] = {
+  '/old-page' => '/',
+  '/old-api-info' => '/api/info',
+  '/old-blog' => '/',
+}
+default['web']['gone'] = [
+  '/removed-page',
+]

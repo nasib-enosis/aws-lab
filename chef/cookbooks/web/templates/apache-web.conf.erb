@@ -1,0 +1,24 @@
+<%# Apache settings for the lab, written by Cinc (cookbooks/web/templates/apache-web.conf.erb). -%>
+# Written by Cinc. Edits made by hand are put back at the next Cinc run.
+
+# Only on the machine itself: from outside, the way in is Nginx on port 80.
+Listen 127.0.0.1:<%= @port %>
+
+# Server Side Includes: lets the home page show values that change with each
+# request (here, the client IP that Nginx passes on in a header).
+<Directory "/var/www/html">
+    Options +Includes
+    AddOutputFilter INCLUDES .html
+</Directory>
+
+# /api/info is a file with no extension, so tell Apache what type it is.
+<Location "/api/info">
+    ForceType application/json
+</Location>
+
+# Access log, one JSON object per line, so CloudWatch can read the fields (layer 3).
+# client = the real client, from the header Nginx adds (Apache itself only sees 127.0.0.1).
+# request_id = the ID Nginx made for this request: the same value is in Nginx's log,
+# so one request can be followed through both. duration_ms = Apache's own time.
+LogFormat "{\"time\":\"%{%Y-%m-%dT%H:%M:%S%z}t\",\"client\":\"%{X-Real-IP}i\",\"request\":\"%r\",\"status\":%>s,\"bytes\":%B,\"duration_ms\":%{ms}T,\"request_id\":\"%{X-Request-ID}i\"}" web_json
+CustomLog "logs/access_log" web_json

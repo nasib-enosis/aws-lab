@@ -1,19 +1,126 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: "Lab 1 web tier, layer 1: security groups only"
+Description: "Lab 3 web tier, layer 1: default VPC lookup, security groups, launch template (Cinc: Nginx in front of Apache) and Auto Scaling group"
 
-# Parameters are inputs you supply at deploy time, so the template is reusable.
+# Layer 1 of 3. Copied from aws-lab-2 layer 2; the instances now run Nginx (port 80) in
+# front of Apache (127.0.0.1:8080), both installed and configured by the Cinc policy.
+# Higher layers repeat everything here and add to it.
+
 Parameters:
-  VpcId:
-    Type: AWS::EC2::VPC::Id
-    Description: VPC for the lab (use the default VPC in the region)
+  # No VpcId / SubnetIds parameters: the DefaultNetwork custom resource below looks them up.
 
-# Resources is the only required section. Each entry becomes a real AWS object.
+  # This type reads the value from SSM Parameter Store at deploy time, so the AMI is
+  # always the latest Amazon Linux 2023 instead of a hard-coded ID that goes stale.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: SSM parameter that points at the latest Amazon Linux 2023 AMI
+
+  # AllowedValues restricts the input to a short list, which also caps cost.
+  # The sandbox allows only t3.micro: a launch template with t3.small was deleted by
+  # its rule checker a minute after it was created.
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+    Description: Instance size (x86 only, to match the AMI)
+
+  # Where the instances download the Cinc (Chef) policy archive from. lab-stack.sh
+  # creates the bucket, uploads chef/dist/web-<revision>.tgz as policies/web.tgz and
+  # passes both values. The key never changes: "lab-stack.sh apply" overwrites the file,
+  # so a server started later also gets the newest policy, and a policy change alone
+  # doesn't change the launch template (no server replacement).
+  ChefBucket:
+    Type: String
+    Description: S3 bucket that holds the policy archive
+  ChefArchiveKey:
+    Type: String
+    Default: policies/web.tgz
+    Description: S3 key of the policy archive
+
 Resources:
+  # ---- Default VPC lookup (custom resource) --------------------------------------
+  # CloudFormation cannot look up the default VPC by itself. A custom resource hands
+  # that job to a Lambda function: CloudFormation calls it on create/update/delete
+  # and reads back the values it returns (here VpcId and SubnetIds).
+
+  # The role the Lambda runs as. The sandbox only lets a role named exactly
+  # lambda_execution_role be given to Lambda, so the name is fixed. A fixed name
+  # needs --capabilities CAPABILITY_NAMED_IAM. Only managed policies are used,
+  # because the sandbox denies inline role policies.
+  LookupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: lambda_execution_role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AmazonEC2ReadOnlyAccess
+
+  # Code given inline (ZipFile) can import cfnresponse, a helper AWS provides that
+  # sends the result back to CloudFormation. If the function never answers,
+  # the stack waits about an hour, so every path must call cfnresponse.send.
+  LookupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 10
+      Role: !GetAtt LookupRole.Arn
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+
+          def handler(event, context):
+              try:
+                  if event["RequestType"] == "Delete":
+                      # Nothing was created, so there is nothing to delete.
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                      return
+                  ec2 = boto3.client("ec2")
+                  vpcs = ec2.describe_vpcs(
+                      Filters=[{"Name": "is-default", "Values": ["true"]}])["Vpcs"]
+                  if not vpcs:
+                      raise Exception("This region has no default VPC")
+                  vpc_id = vpcs[0]["VpcId"]
+                  # Default subnets are one per AZ, so 2 of them are in 2 AZs.
+                  # Sorting by AZ makes every run pick the same 2.
+                  subnets = ec2.describe_subnets(Filters=[
+                      {"Name": "vpc-id", "Values": [vpc_id]},
+                      {"Name": "default-for-az", "Values": ["true"]},
+                  ])["Subnets"]
+                  subnets.sort(key=lambda s: s["AvailabilityZone"])
+                  if len(subnets) < 2:
+                      raise Exception("The default VPC has fewer than 2 default subnets")
+                  data = {
+                      "VpcId": vpc_id,
+                      "SubnetIds": [s["SubnetId"] for s in subnets[:2]],
+                  }
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, data, vpc_id)
+              except Exception as e:
+                  print(e)
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, reason=str(e))
+
+  # The custom resource itself. ServiceToken says which function handles it.
+  # Its results are read with !GetAtt DefaultNetwork.VpcId / .SubnetIds.
+  DefaultNetwork:
+    Type: Custom::DefaultNetwork
+    Properties:
+      ServiceToken: !GetAtt LookupFunction.Arn
+
+  # ---- Security groups ----------------------------------------------------------
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupDescription: "lab alb: HTTP from the internet"
-      VpcId: !Ref VpcId
+      VpcId: !GetAtt DefaultNetwork.VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
@@ -23,27 +130,144 @@ Resources:
         - Key: Name
           Value: lab-alb-sg
 
+  # Port 80 is Nginx. Apache's port (8080) is not opened here, and Apache listens on
+  # 127.0.0.1 only, so it can't be reached from outside either way.
+  # (There is no load balancer until layer 2; the ALB group already exists for it.)
   WebSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
       GroupDescription: "lab web: HTTP only from the ALB security group"
-      VpcId: !Ref VpcId
+      VpcId: !GetAtt DefaultNetwork.VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
-          # !Ref on a security group returns its group ID. Using it here also tells
-          # CloudFormation to create the ALB group first (an implicit dependency).
           SourceSecurityGroupId: !Ref AlbSecurityGroup
       Tags:
         - Key: Name
           Value: lab-web-sg
 
-# Outputs show values after deploy and can be exported to other stacks.
+  # ---- Instance role, launch template, Auto Scaling group -----------------------
+  # The role lets you open a shell on an instance from the console (Session Manager)
+  # with no SSH key and no inbound port. Deploying it needs --capabilities CAPABILITY_IAM.
+  WebInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        # Lets the instance download the policy archive from S3. (A policy limited to
+        # the one bucket would be tighter, but that needs an inline policy, which the
+        # sandbox denies.)
+        - arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+
+  # EC2 attaches a role through an instance profile, which wraps the role.
+  WebInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref WebInstanceRole
+
+  # The launch template is the blueprint every instance in the group is built from.
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${AWS::StackName}-web"
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        SecurityGroupIds:
+          - !Ref WebSecurityGroup
+        IamInstanceProfile:
+          Arn: !GetAtt WebInstanceProfile.Arn
+        # Require IMDSv2 (token based) for the instance metadata service.
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+        # User data runs once, at an instance's first boot. Fn::Base64 encodes it as EC2
+        # requires. !Sub fills in ${AWS::...} and ${ChefBucket}-style names; plain $VAR
+        # is bash and is left alone. Output goes to /var/log/cloud-init-output.log.
+        #
+        # Steps: install the Cinc client, download and unpack the policy archive, run it,
+        # then tell CloudFormation whether it worked (cfn-signal). The Auto Scaling
+        # group's CreationPolicy waits for those signals.
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            dnf install -y aws-cfn-bootstrap
+
+            configure() {
+              # Install Cinc Client 18 (the free build of Chef Infra Client). Retried, because
+              # at first boot another process can hold the package manager's lock for a moment.
+              for attempt in 1 2 3 4 5; do
+                curl -fsSL https://omnitruck.cinc.sh/install.sh | bash -s -- -v 18 && break
+                echo "Cinc install attempt $attempt failed, retrying in 15 seconds"
+                sleep 15
+              done
+              command -v cinc-client >/dev/null || return 1
+              # The hint file tells Ohai it runs on EC2, so it collects node['ec2'] facts.
+              mkdir -p /etc/cinc/ohai/hints && echo '{}' > /etc/cinc/ohai/hints/ec2.json
+              aws s3 cp "s3://${ChefBucket}/${ChefArchiveKey}" /tmp/policy.tgz --region ${AWS::Region} || return 1
+              mkdir -p /opt/chef-policy && tar -xzf /tmp/policy.tgz -C /opt/chef-policy || return 1
+              # -z = local mode: no Chef server. The archive's .cinc/config.rb points
+              # cinc-client at the policy inside it.
+              cd /opt/chef-policy && cinc-client -z
+            }
+
+            configure
+            # $? is the exit code of configure: 0 = success, anything else = failure.
+            /opt/aws/bin/cfn-signal -e $? --stack ${AWS::StackName} --resource WebAutoScalingGroup --region ${AWS::Region}
+
+  # The Auto Scaling group keeps the desired number of instances running, spread over
+  # the 2 subnets (Availability Zones) the lookup found. There is no load balancer yet, so
+  # health is judged by EC2 status checks only.
+  # CreationPolicy: on create, CloudFormation waits for 2 success signals (one per
+  # instance, sent at the end of the user data) before marking this resource complete.
+  # A failure signal, or no signals within 15 minutes, fails the stack.
+  WebAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    CreationPolicy:
+      ResourceSignal:
+        Count: 2
+        Timeout: PT15M
+    Properties:
+      AutoScalingGroupName: !Sub "${AWS::StackName}-web-asg"
+      MinSize: "2"
+      MaxSize: "3"
+      DesiredCapacity: "2"
+      VPCZoneIdentifier: !GetAtt DefaultNetwork.SubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebLaunchTemplate
+        Version: !GetAtt WebLaunchTemplate.LatestVersionNumber
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 120
+      Tags:
+        - Key: Name
+          Value: lab-web
+          PropagateAtLaunch: true
+
 Outputs:
+  VpcId:
+    Description: Default VPC found by the lookup
+    Value: !GetAtt DefaultNetwork.VpcId
+  SubnetIds:
+    Description: The 2 default subnets (different AZs) found by the lookup
+    Value: !Join [",", !GetAtt DefaultNetwork.SubnetIds]
   AlbSecurityGroupId:
     Description: ID of the ALB security group
     Value: !Ref AlbSecurityGroup
   WebSecurityGroupId:
     Description: ID of the web tier security group
     Value: !Ref WebSecurityGroup
+  AutoScalingGroupName:
+    Description: Name of the Auto Scaling group
+    Value: !Ref WebAutoScalingGroup
+  LaunchTemplateId:
+    Description: ID of the launch template
+    Value: !Ref WebLaunchTemplate
