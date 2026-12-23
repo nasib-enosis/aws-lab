@@ -1,0 +1,53 @@
+{
+  "revision_id": "f1bf1baf52dd5a48a35119f54912f55c89a944250544bee9b797fe4ab7a03d1f",
+  "name": "eip_demo",
+  "run_list": [
+    "recipe[lab_eip::default]"
+  ],
+  "included_policy_locks": [
+
+  ],
+  "cookbook_locks": {
+    "lab_eip": {
+      "version": "1.0.0",
+      "identifier": "60a2a833285aac983f3a7e3dabdb23ef300cb0e6",
+      "dotted_decimal_identifier": "27200441060711084.42853716918643675.39510210293990",
+      "source": "../cookbooks/lab_eip",
+      "cache_key": null,
+      "scm_info": {
+        "scm": "git",
+        "remote": "git@github.com:nasib-enosis/aws-lab.git",
+        "revision": "ca0d19b4de167f8cbd3a6bffa898697906938f72",
+        "working_tree_clean": true,
+        "published": true,
+        "synchronized_remote_branches": [
+          "origin/HEAD -> origin/main",
+          "origin/feat/cinc-policy",
+          "origin/main"
+        ]
+      },
+      "source_options": {
+        "path": "../cookbooks/lab_eip"
+      }
+    }
+  },
+  "default_attributes": {
+
+  },
+  "override_attributes": {
+
+  },
+  "solution_dependencies": {
+    "Policyfile": [
+      [
+        "lab_eip",
+        ">= 0.0.0"
+      ]
+    ],
+    "dependencies": {
+      "lab_eip (1.0.0)": [
+
+      ]
+    }
+  }
+}

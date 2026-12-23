@@ -1,0 +1,53 @@
+{
+  "revision_id": "a3824189b00e39a4e5ec70f5c0af019e80cca0d58205f72a799c500619bf72ec",
+  "name": "apache",
+  "run_list": [
+    "recipe[lab_apache::default]"
+  ],
+  "included_policy_locks": [
+
+  ],
+  "cookbook_locks": {
+    "lab_apache": {
+      "version": "1.0.0",
+      "identifier": "f7fd98ad3f558f1712f746ea27ec61e295689b35",
+      "dotted_decimal_identifier": "69803151430997391.6494777720317932.107625797163829",
+      "source": "../cookbooks/lab_apache",
+      "cache_key": null,
+      "scm_info": {
+        "scm": "git",
+        "remote": "git@github.com:nasib-enosis/aws-lab.git",
+        "revision": "ca0d19b4de167f8cbd3a6bffa898697906938f72",
+        "working_tree_clean": true,
+        "published": true,
+        "synchronized_remote_branches": [
+          "origin/HEAD -> origin/main",
+          "origin/feat/cinc-policy",
+          "origin/main"
+        ]
+      },
+      "source_options": {
+        "path": "../cookbooks/lab_apache"
+      }
+    }
+  },
+  "default_attributes": {
+
+  },
+  "override_attributes": {
+
+  },
+  "solution_dependencies": {
+    "Policyfile": [
+      [
+        "lab_apache",
+        ">= 0.0.0"
+      ]
+    ],
+    "dependencies": {
+      "lab_apache (1.0.0)": [
+
+      ]
+    }
+  }
+}

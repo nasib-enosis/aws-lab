@@ -1,0 +1,53 @@
+{
+  "revision_id": "d9991afc852ea671ae23b3d4e632db33ff39519d5915fc1df7cd2b837536fcad",
+  "name": "nginx",
+  "run_list": [
+    "recipe[lab_nginx::default]"
+  ],
+  "included_policy_locks": [
+
+  ],
+  "cookbook_locks": {
+    "lab_nginx": {
+      "version": "1.0.0",
+      "identifier": "4abb7793c15204673f9e1ba127e78173a9f8387a",
+      "dotted_decimal_identifier": "21035270531011076.29061870902126567.142333772839034",
+      "source": "../cookbooks/lab_nginx",
+      "cache_key": null,
+      "scm_info": {
+        "scm": "git",
+        "remote": "git@github.com:nasib-enosis/aws-lab.git",
+        "revision": "ca0d19b4de167f8cbd3a6bffa898697906938f72",
+        "working_tree_clean": true,
+        "published": true,
+        "synchronized_remote_branches": [
+          "origin/HEAD -> origin/main",
+          "origin/feat/cinc-policy",
+          "origin/main"
+        ]
+      },
+      "source_options": {
+        "path": "../cookbooks/lab_nginx"
+      }
+    }
+  },
+  "default_attributes": {
+
+  },
+  "override_attributes": {
+
+  },
+  "solution_dependencies": {
+    "Policyfile": [
+      [
+        "lab_nginx",
+        ">= 0.0.0"
+      ]
+    ],
+    "dependencies": {
+      "lab_nginx (1.0.0)": [
+
+      ]
+    }
+  }
+}

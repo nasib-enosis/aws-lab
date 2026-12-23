@@ -1,0 +1,36 @@
+# Managed by Cinc (lab_nginx). Manual edits are overwritten.
+user nginx;
+worker_processes auto;
+error_log /var/log/nginx/error.log;
+pid /run/nginx.pid;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    access_log /var/log/nginx/access.log;
+    server_tokens off;
+
+    # Look the backend name up at request time, so nginx starts even before it exists
+    # and follows the load balancer when its addresses change.
+    resolver <%= node['lab_nginx']['resolver'] %> valid=10s;
+
+    server {
+        listen 80 default_server;
+        root /usr/share/nginx/html;
+
+        location = /health {
+            default_type text/plain;
+            return 200 "ok\n";
+        }
+
+        location /app/ {
+            set $backend "<%= node['lab_nginx']['backend'] %>";
+            rewrite ^/app/(.*)$ /$1 break;
+            proxy_pass $backend;
+        }
+    }
+}

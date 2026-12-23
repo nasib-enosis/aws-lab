@@ -1,0 +1,958 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Networking lab: VPC, subnets, routing, gateways, firewalls, load balancers, DNS, and nginx/Apache set up by Cinc"
+
+# One template for the whole lab. BuildStage lets you grow it step by step:
+#   network  -> VPC, subnets, Internet Gateway, route tables              (no hourly cost)
+#   security -> adds security groups and the public network ACL           (no hourly cost)
+#   compute  -> adds NAT Gateway, S3 endpoint, nginx and Apache servers   (bills)
+#   full     -> adds load balancers and the private DNS zone              (bills)
+# Parameters you leave out of an update keep their previous values.
+
+Parameters:
+  BuildStage:
+    Type: String
+    Default: network
+    AllowedValues: [network, security, compute, full]
+
+  MyIpCidr:
+    Type: String
+    Description: Your public IP with /32. Only this address can reach the lab.
+    AllowedPattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$'
+
+  ArtifactBucket:
+    Type: String
+    Default: ""
+    Description: S3 bucket that holds the Cinc package and the policy archives
+
+  # "none" means plain servers: Cinc is not installed and a placeholder page is served.
+  NginxPolicyVersion:
+    Type: String
+    Default: none
+    AllowedPattern: '^(none|[0-9]+\.[0-9]+\.[0-9]+)$'
+
+  ApachePolicyVersion:
+    Type: String
+    Default: none
+    AllowedPattern: '^(none|[0-9]+\.[0-9]+\.[0-9]+)$'
+
+  NginxCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 4
+    Description: Use 3 to get an uneven split across zones for the cross-zone exercise
+
+  ApacheCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 4
+
+  NatPerAz:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+
+  EnableNlb:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+
+  NlbCrossZone:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+
+  EnableEipDemo:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+
+  BlockTestCidr:
+    Type: String
+    Default: ""
+    Description: Optional CIDR that the public network ACL denies
+
+  AllowOutboundEphemeral:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Set false to see what a stateless firewall does without the reply ports
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small]
+
+Conditions:
+  StageSecurity: !Not [!Equals [!Ref BuildStage, network]]
+  StageCompute: !Or
+    - !Equals [!Ref BuildStage, compute]
+    - !Equals [!Ref BuildStage, full]
+  StageFull: !Equals [!Ref BuildStage, full]
+  SecondNat: !And [!Condition StageCompute, !Equals [!Ref NatPerAz, "true"]]
+  UseNlb: !And [!Condition StageFull, !Equals [!Ref EnableNlb, "true"]]
+  UseEipDemo: !And [!Condition StageCompute, !Equals [!Ref EnableEipDemo, "true"]]
+  HasTestBlock: !And [!Condition StageSecurity, !Not [!Equals [!Ref BlockTestCidr, ""]]]
+  HasEphemeralOut: !And [!Condition StageSecurity, !Equals [!Ref AllowOutboundEphemeral, "true"]]
+  HasBucket: !Not [!Equals [!Ref ArtifactBucket, ""]]
+
+Resources:
+  # ==== Stage: network ===========================================================
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-vpc"}]
+
+  VpcIpv6:
+    Type: AWS::EC2::VPCCidrBlock
+    Properties:
+      VpcId: !Ref Vpc
+      AmazonProvidedIpv6CidrBlock: true
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-igw"}]
+
+  IgwAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-public-a"}]
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-public-b"}]
+
+  AppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-app-a"}]
+
+  AppSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-app-b"}]
+
+  DataSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.20.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-data-a"}]
+
+  DataSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.21.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-data-b"}]
+
+  # A subnet is "public" only because its route table points at the Internet Gateway.
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-public-rt"}]
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRouteTable}
+  PublicAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable}
+
+  AppRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-app-rt-a"}]
+  AppRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-app-rt-b"}]
+  AppAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref AppSubnetA, RouteTableId: !Ref AppRouteTableA}
+  AppAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref AppSubnetB, RouteTableId: !Ref AppRouteTableB}
+
+  # The data tier has no default route: it cannot reach the internet at all.
+  DataRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-data-rt"}]
+  DataAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref DataSubnetA, RouteTableId: !Ref DataRouteTable}
+  DataAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref DataSubnetB, RouteTableId: !Ref DataRouteTable}
+
+  # ==== Stage: security ==========================================================
+  # Network ACL: stateless, numbered rules, first match wins.
+  PublicNacl:
+    Type: AWS::EC2::NetworkAcl
+    Condition: StageSecurity
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-public-nacl"}]
+
+  NaclInDenyTest:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: HasTestBlock
+    Properties:
+      NetworkAclId: !Ref PublicNacl
+      RuleNumber: 90
+      Protocol: -1
+      RuleAction: deny
+      CidrBlock: !Ref BlockTestCidr
+
+  NaclInHttp:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: StageSecurity
+    Properties:
+      NetworkAclId: !Ref PublicNacl
+      RuleNumber: 100
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !Ref MyIpCidr
+      PortRange: {From: 80, To: 80}
+
+  NaclInVpc:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: StageSecurity
+    Properties:
+      NetworkAclId: !Ref PublicNacl
+      RuleNumber: 110
+      Protocol: -1
+      RuleAction: allow
+      CidrBlock: 10.20.0.0/16
+
+  # Replies from the internet to the NAT Gateway arrive on these ports.
+  NaclInEphemeral:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: StageSecurity
+    Properties:
+      NetworkAclId: !Ref PublicNacl
+      RuleNumber: 120
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+      PortRange: {From: 1024, To: 65535}
+
+  NaclOutHttp:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: StageSecurity
+    Properties:
+      NetworkAclId: !Ref PublicNacl
+      RuleNumber: 100
+      Egress: true
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+      PortRange: {From: 80, To: 80}
+
+  NaclOutHttps:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: StageSecurity
+    Properties:
+      NetworkAclId: !Ref PublicNacl
+      RuleNumber: 110
+      Egress: true
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+      PortRange: {From: 443, To: 443}
+
+  NaclOutVpc:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: StageSecurity
+    Properties:
+      NetworkAclId: !Ref PublicNacl
+      RuleNumber: 120
+      Egress: true
+      Protocol: -1
+      RuleAction: allow
+      CidrBlock: 10.20.0.0/16
+
+  # Replies to your browser leave on these ports.
+  NaclOutEphemeral:
+    Type: AWS::EC2::NetworkAclEntry
+    Condition: HasEphemeralOut
+    Properties:
+      NetworkAclId: !Ref PublicNacl
+      RuleNumber: 130
+      Egress: true
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+      PortRange: {From: 1024, To: 65535}
+
+  NaclAssocA:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Condition: StageSecurity
+    Properties: {SubnetId: !Ref PublicSubnetA, NetworkAclId: !Ref PublicNacl}
+  NaclAssocB:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Condition: StageSecurity
+    Properties: {SubnetId: !Ref PublicSubnetB, NetworkAclId: !Ref PublicNacl}
+
+  # Security groups: stateful. Each one allows only the layer in front of it.
+  PublicAlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: StageSecurity
+    Properties:
+      GroupDescription: "lab public alb: HTTP from your IP"
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref MyIpCidr}
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-public-alb-sg"}]
+
+  NlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseNlb
+    Properties:
+      GroupDescription: "lab nlb: HTTP from your IP"
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref MyIpCidr}
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-nlb-sg"}]
+
+  NginxSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: StageSecurity
+    Properties:
+      GroupDescription: "lab nginx: HTTP from the public alb"
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref PublicAlbSg}
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-nginx-sg"}]
+
+  NginxFromNlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: UseNlb
+    Properties:
+      GroupId: !Ref NginxSg
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      SourceSecurityGroupId: !Ref NlbSg
+
+  InternalAlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: StageSecurity
+    Properties:
+      GroupDescription: "lab internal alb: HTTP from nginx"
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref NginxSg}
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-internal-alb-sg"}]
+
+  ApacheSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: StageSecurity
+    Properties:
+      GroupDescription: "lab apache: HTTP from the internal alb"
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref InternalAlbSg}
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-apache-sg"}]
+
+  EipDemoSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseEipDemo
+    Properties:
+      GroupDescription: "lab eip demo: HTTP from your IP"
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref MyIpCidr}
+
+  # ==== Stage: compute ===========================================================
+  NatEipA:
+    Type: AWS::EC2::EIP
+    Condition: StageCompute
+    DependsOn: IgwAttachment
+    Properties: {Domain: vpc}
+  NatGatewayA:
+    Type: AWS::EC2::NatGateway
+    Condition: StageCompute
+    DependsOn: PublicDefaultRoute
+    Properties:
+      AllocationId: !GetAtt NatEipA.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-nat-a"}]
+
+  NatEipB:
+    Type: AWS::EC2::EIP
+    Condition: SecondNat
+    DependsOn: IgwAttachment
+    Properties: {Domain: vpc}
+  NatGatewayB:
+    Type: AWS::EC2::NatGateway
+    Condition: SecondNat
+    DependsOn: PublicDefaultRoute
+    Properties:
+      AllocationId: !GetAtt NatEipB.AllocationId
+      SubnetId: !Ref PublicSubnetB
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-nat-b"}]
+
+  AppDefaultRouteA:
+    Type: AWS::EC2::Route
+    Condition: StageCompute
+    Properties:
+      RouteTableId: !Ref AppRouteTableA
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGatewayA
+  AppDefaultRouteB:
+    Type: AWS::EC2::Route
+    Condition: StageCompute
+    Properties:
+      RouteTableId: !Ref AppRouteTableB
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !If [SecondNat, !Ref NatGatewayB, !Ref NatGatewayA]
+
+  # Gateway endpoint (no charge): S3 traffic stays inside AWS. This is how the data tier
+  # gets the Cinc package, the policy archive and Amazon Linux packages with no internet.
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: StageCompute
+    Properties:
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcId: !Ref Vpc
+      RouteTableIds: [!Ref AppRouteTableA, !Ref AppRouteTableB, !Ref DataRouteTable]
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Condition: StageCompute
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies: !If
+        - HasBucket
+        - - PolicyName: read-artifacts
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub "arn:aws:s3:::${ArtifactBucket}/*"
+        - !Ref AWS::NoValue
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: StageCompute
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  NginxLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: StageCompute
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        SecurityGroupIds: [!Ref NginxSg]
+        IamInstanceProfile: {Arn: !GetAtt InstanceProfile.Arn}
+        MetadataOptions: {HttpEndpoint: enabled, HttpTokens: required}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            exec > >(tee /var/log/lab-bootstrap.log /dev/console) 2>&1
+            set -euxo pipefail
+            export HOME=/root
+            ROLE=nginx
+            VERSION="${NginxPolicyVersion}"
+            BUCKET="${ArtifactBucket}"
+            REGION="${AWS::Region}"
+            TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            IID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+            mkdir -p /opt/lab/chef /opt/lab/www
+            if [ "$VERSION" = "none" ]; then
+              echo "<h1>$ROLE: not configured yet</h1><p>$IID in $AZ</p>" > /opt/lab/www/index.html
+              echo ok > /opt/lab/www/health
+              systemd-run --unit=lab-placeholder python3 -m http.server 80 --directory /opt/lab/www
+              exit 0
+            fi
+            aws s3 cp "s3://$BUCKET/cinc/cinc.rpm" /tmp/cinc.rpm --region "$REGION"
+            dnf install -y /tmp/cinc.rpm
+            aws s3 cp "s3://$BUCKET/policies/$ROLE/$VERSION.tgz" /tmp/policy.tgz --region "$REGION"
+            tar -xzf /tmp/policy.tgz -C /opt/lab/chef
+            printf '{"lab":{"policy_version":"%s","instance_id":"%s","az":"%s"}}' "$VERSION" "$IID" "$AZ" > /opt/lab/node.json
+            cd /opt/lab/chef
+            cinc-client -z -j /opt/lab/node.json
+
+  ApacheLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: StageCompute
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        SecurityGroupIds: [!Ref ApacheSg]
+        IamInstanceProfile: {Arn: !GetAtt InstanceProfile.Arn}
+        MetadataOptions: {HttpEndpoint: enabled, HttpTokens: required}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            exec > >(tee /var/log/lab-bootstrap.log /dev/console) 2>&1
+            set -euxo pipefail
+            export HOME=/root
+            ROLE=apache
+            VERSION="${ApachePolicyVersion}"
+            BUCKET="${ArtifactBucket}"
+            REGION="${AWS::Region}"
+            TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            IID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+            mkdir -p /opt/lab/chef /opt/lab/www
+            if [ "$VERSION" = "none" ]; then
+              echo "<h1>$ROLE: not configured yet</h1><p>$IID in $AZ</p>" > /opt/lab/www/index.html
+              echo ok > /opt/lab/www/health
+              systemd-run --unit=lab-placeholder python3 -m http.server 80 --directory /opt/lab/www
+              exit 0
+            fi
+            aws s3 cp "s3://$BUCKET/cinc/cinc.rpm" /tmp/cinc.rpm --region "$REGION"
+            dnf install -y /tmp/cinc.rpm
+            aws s3 cp "s3://$BUCKET/policies/$ROLE/$VERSION.tgz" /tmp/policy.tgz --region "$REGION"
+            tar -xzf /tmp/policy.tgz -C /opt/lab/chef
+            printf '{"lab":{"policy_version":"%s","instance_id":"%s","az":"%s"}}' "$VERSION" "$IID" "$AZ" > /opt/lab/node.json
+            cd /opt/lab/chef
+            cinc-client -z -j /opt/lab/node.json
+
+  # The rolling update replaces one server at a time when the version changes.
+  # It waits 5 minutes per server but does not check the result, so check target health.
+  NginxAsg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Condition: StageCompute
+    DependsOn: [AppDefaultRouteA, AppDefaultRouteB, AppAssocA, AppAssocB, S3Endpoint]
+    UpdatePolicy:
+      AutoScalingRollingUpdate: {MinInstancesInService: 1, MaxBatchSize: 1, PauseTime: PT5M}
+    Properties:
+      MinSize: "1"
+      MaxSize: "4"
+      DesiredCapacity: !Ref NginxCount
+      VPCZoneIdentifier: [!Ref AppSubnetA, !Ref AppSubnetB]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NginxLaunchTemplate
+        Version: !GetAtt NginxLaunchTemplate.LatestVersionNumber
+      TargetGroupARNs: !If
+        - UseNlb
+        - [!Ref NginxTargetGroup, !Ref NlbTargetGroup]
+        - !If [StageFull, [!Ref NginxTargetGroup], !Ref "AWS::NoValue"]
+      HealthCheckType: !If [StageFull, ELB, EC2]
+      HealthCheckGracePeriod: 300
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-nginx", PropagateAtLaunch: true}
+        # Referencing the listener makes CloudFormation create it before this group.
+        - {Key: listener, Value: !If [StageFull, !Ref PublicListener, none], PropagateAtLaunch: false}
+
+  ApacheAsg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Condition: StageCompute
+    DependsOn: [DataAssocA, DataAssocB, S3Endpoint]
+    UpdatePolicy:
+      AutoScalingRollingUpdate: {MinInstancesInService: 1, MaxBatchSize: 1, PauseTime: PT5M}
+    Properties:
+      MinSize: "1"
+      MaxSize: "4"
+      DesiredCapacity: !Ref ApacheCount
+      VPCZoneIdentifier: [!Ref DataSubnetA, !Ref DataSubnetB]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref ApacheLaunchTemplate
+        Version: !GetAtt ApacheLaunchTemplate.LatestVersionNumber
+      TargetGroupARNs: !If [StageFull, [!Ref ApacheTargetGroup], !Ref "AWS::NoValue"]
+      HealthCheckType: !If [StageFull, ELB, EC2]
+      HealthCheckGracePeriod: 300
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-apache", PropagateAtLaunch: true}
+        - {Key: listener, Value: !If [StageFull, !Ref InternalListener, none], PropagateAtLaunch: false}
+
+  # Elastic IP failover demo. CloudFormation creates the address and two servers but does
+  # not attach the address: the Cinc policy "eip_demo" does that, on whichever server you run it.
+  DemoRole:
+    Type: AWS::IAM::Role
+    Condition: UseEipDemo
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: move-demo-address
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeAddresses
+                Resource: "*"
+              - Effect: Allow
+                Action: ec2:AssociateAddress
+                Resource:
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/${DemoEip.AllocationId}"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*"
+              - Effect: Allow
+                Action: ec2:AssociateAddress
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  StringEquals:
+                    "ec2:ResourceTag/aws:cloudformation:stack-name": !Ref "AWS::StackName"
+              - !If
+                - HasBucket
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub "arn:aws:s3:::${ArtifactBucket}/*"
+                - !Ref "AWS::NoValue"
+
+  DemoProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: UseEipDemo
+    Properties:
+      Roles: [!Ref DemoRole]
+
+  DemoLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: UseEipDemo
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: {Arn: !GetAtt DemoProfile.Arn}
+        MetadataOptions: {HttpEndpoint: enabled, HttpTokens: required}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            exec > >(tee /var/log/lab-bootstrap.log /dev/console) 2>&1
+            set -euxo pipefail
+            TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            IID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+            mkdir -p /opt/lab/www
+            echo "<h1>demo server</h1><p>$IID in $AZ</p>" > /opt/lab/www/index.html
+            cat > /etc/systemd/system/lab-demo.service <<'UNIT'
+            [Unit]
+            Description=Lab demo page
+            [Service]
+            ExecStart=/usr/bin/python3 -m http.server 80 --directory /opt/lab/www
+            [Install]
+            WantedBy=multi-user.target
+            UNIT
+            systemctl enable --now lab-demo
+            # Running this script makes this server take the Elastic IP.
+            cat > /opt/lab/run-eip-policy.sh <<'SCRIPT'
+            #!/bin/bash
+            set -euo pipefail
+            export HOME=/root LANG=C.UTF-8 LC_ALL=C.UTF-8
+            VERSION="$1"
+            TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            IID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            if ! command -v cinc-client >/dev/null; then
+              aws s3 cp "s3://${ArtifactBucket}/cinc/cinc.rpm" /tmp/cinc.rpm --region "${AWS::Region}"
+              dnf install -y /tmp/cinc.rpm
+            fi
+            rm -rf /opt/lab/chef && mkdir -p /opt/lab/chef
+            aws s3 cp "s3://${ArtifactBucket}/policies/eip_demo/$VERSION.tgz" /tmp/eip.tgz --region "${AWS::Region}"
+            tar -xzf /tmp/eip.tgz -C /opt/lab/chef
+            printf '{"lab":{"instance_id":"%s"},"lab_eip":{"allocation_id":"%s","region":"%s"}}' "$IID" "${DemoEip.AllocationId}" "${AWS::Region}" > /opt/lab/node.json
+            cd /opt/lab/chef
+            cinc-client -z -j /opt/lab/node.json
+            SCRIPT
+            chmod 700 /opt/lab/run-eip-policy.sh
+
+  DemoPrimary:
+    Type: AWS::EC2::Instance
+    Condition: UseEipDemo
+    DependsOn: [PublicDefaultRoute, PublicAssocA]
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref DemoLaunchTemplate
+        Version: !GetAtt DemoLaunchTemplate.LatestVersionNumber
+      # A temporary public IP lets the server reach Session Manager and S3.
+      NetworkInterfaces:
+        - {DeviceIndex: "0", SubnetId: !Ref PublicSubnetA, GroupSet: [!Ref EipDemoSg], AssociatePublicIpAddress: true}
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-demo-primary"}]
+
+  DemoStandby:
+    Type: AWS::EC2::Instance
+    Condition: UseEipDemo
+    DependsOn: [PublicDefaultRoute, PublicAssocB]
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref DemoLaunchTemplate
+        Version: !GetAtt DemoLaunchTemplate.LatestVersionNumber
+      NetworkInterfaces:
+        - {DeviceIndex: "0", SubnetId: !Ref PublicSubnetB, GroupSet: [!Ref EipDemoSg], AssociatePublicIpAddress: true}
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-demo-standby"}]
+
+  DemoEip:
+    Type: AWS::EC2::EIP
+    Condition: UseEipDemo
+    DependsOn: IgwAttachment
+    Properties: {Domain: vpc}
+
+  # ==== Stage: full ==============================================================
+  PublicAlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: StageFull
+    DependsOn: [PublicDefaultRoute, PublicAssocA, PublicAssocB]
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      SecurityGroups: [!Ref PublicAlbSg]
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+
+  NginxTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: StageFull
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 80
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+
+  PublicListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: StageFull
+    Properties:
+      LoadBalancerArn: !Ref PublicAlb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref NginxTargetGroup}
+
+  AboutRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: StageFull
+    Properties:
+      ListenerArn: !Ref PublicListener
+      Priority: 10
+      Conditions: [{Field: path-pattern, Values: [/about]}]
+      Actions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: "200"
+            ContentType: text/plain
+            MessageBody: "Answered by the ALB itself, no server involved."
+
+  RedirectRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: StageFull
+    Properties:
+      ListenerArn: !Ref PublicListener
+      Priority: 20
+      Conditions: [{Field: path-pattern, Values: [/old]}]
+      Actions:
+        - Type: redirect
+          RedirectConfig: {Path: /, StatusCode: HTTP_302}
+
+  InternalAlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: StageFull
+    Properties:
+      Type: application
+      Scheme: internal
+      SecurityGroups: [!Ref InternalAlbSg]
+      Subnets: [!Ref AppSubnetA, !Ref AppSubnetB]
+
+  ApacheTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: StageFull
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 80
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+
+  InternalListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: StageFull
+    Properties:
+      LoadBalancerArn: !Ref InternalAlb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref ApacheTargetGroup}
+
+  NlbEipA:
+    Type: AWS::EC2::EIP
+    Condition: UseNlb
+    DependsOn: IgwAttachment
+    Properties: {Domain: vpc}
+  NlbEipB:
+    Type: AWS::EC2::EIP
+    Condition: UseNlb
+    DependsOn: IgwAttachment
+    Properties: {Domain: vpc}
+
+  Nlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: UseNlb
+    DependsOn: [PublicDefaultRoute, PublicAssocA, PublicAssocB]
+    Properties:
+      Type: network
+      Scheme: internet-facing
+      SecurityGroups: [!Ref NlbSg]
+      SubnetMappings:
+        - {SubnetId: !Ref PublicSubnetA, AllocationId: !GetAtt NlbEipA.AllocationId}
+        - {SubnetId: !Ref PublicSubnetB, AllocationId: !GetAtt NlbEipB.AllocationId}
+      LoadBalancerAttributes:
+        - {Key: load_balancing.cross_zone.enabled, Value: !Ref NlbCrossZone}
+
+  NlbTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: UseNlb
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: TCP
+      Port: 80
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+
+  NlbListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: UseNlb
+    Properties:
+      LoadBalancerArn: !Ref Nlb
+      Port: 80
+      Protocol: TCP
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref NlbTargetGroup}
+
+  PrivateZone:
+    Type: AWS::Route53::HostedZone
+    Condition: StageFull
+    Properties:
+      Name: lab.internal
+      VPCs:
+        - {VPCId: !Ref Vpc, VPCRegion: !Ref "AWS::Region"}
+
+  DataAliasRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: StageFull
+    Properties:
+      HostedZoneId: !Ref PrivateZone
+      Name: data.lab.internal
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt InternalAlb.DNSName
+        HostedZoneId: !GetAtt InternalAlb.CanonicalHostedZoneID
+
+  WwwCnameRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: StageFull
+    Properties:
+      HostedZoneId: !Ref PrivateZone
+      Name: www.lab.internal
+      Type: CNAME
+      TTL: "60"
+      ResourceRecords: [data.lab.internal]
+
+  TxtRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: StageFull
+    Properties:
+      HostedZoneId: !Ref PrivateZone
+      Name: note.lab.internal
+      Type: TXT
+      TTL: "60"
+      ResourceRecords: ['"aws networking lab"']
+
+Outputs:
+  VpcId:
+    Value: !Ref Vpc
+  PublicUrl:
+    Condition: StageFull
+    Value: !Sub "http://${PublicAlb.DNSName}"
+  NlbAddressA:
+    Condition: UseNlb
+    Value: !Ref NlbEipA
+  NlbAddressB:
+    Condition: UseNlb
+    Value: !Ref NlbEipB
+  NginxTargetGroupArn:
+    Condition: StageFull
+    Value: !Ref NginxTargetGroup
+  ApacheTargetGroupArn:
+    Condition: StageFull
+    Value: !Ref ApacheTargetGroup
+  NginxAsgName:
+    Condition: StageCompute
+    Value: !Ref NginxAsg
+  ApacheAsgName:
+    Condition: StageCompute
+    Value: !Ref ApacheAsg
+  DemoAddress:
+    Condition: UseEipDemo
+    Value: !Ref DemoEip
+  DemoAllocationId:
+    Condition: UseEipDemo
+    Value: !GetAtt DemoEip.AllocationId
+  DemoPrimaryId:
+    Condition: UseEipDemo
+    Value: !Ref DemoPrimary
+  DemoStandbyId:
+    Condition: UseEipDemo
+    Value: !Ref DemoStandby
