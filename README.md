@@ -62,6 +62,7 @@ The templates were written for a restricted sandbox account (KodeKloud). That's 
 - they deploy to `us-east-1`;
 - they use only AWS-managed IAM policies;
 - the Lambda role is named `lambda_execution_role`;
+- the Lambda function's timeout is 10 seconds, the most the sandbox allows;
 - alarms and the dashboard are kept when the stack is deleted.
 
 In a normal account, you can remove the `DeletionPolicy: Retain` / `UpdateReplacePolicy: Retain` lines.

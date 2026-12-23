@@ -34,6 +34,7 @@ asked, what was decided and why, what was tested, and what was deliberately left
   use `ManagedPolicyArns` only. **A role can be passed to Lambda only if it's named exactly
   `lambda_execution_role`** → deploys need `CAPABILITY_NAMED_IAM`, and only one stack at a time can
   hold that role.
+- **Lambda timeout: 10 seconds at most.** A higher value deploys, but the sandbox sends a warning.
 - **`cloudwatch:DeleteAlarms` and `DeleteDashboards` are denied** → every alarm and the dashboard has
   `DeletionPolicy: Retain` + `UpdateReplacePolicy: Retain`, and no name property, so leftovers don't
   clash. Retained alarms pile up until the sandbox is reset. That's expected.

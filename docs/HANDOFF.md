@@ -49,6 +49,7 @@ can continue without drifting. Read `CLAUDE.md` first: it has the working rules 
   (`Custom::DefaultNetwork`). The function returns `VpcId` and the first 2 default subnets sorted by AZ.
   On delete it just reports success. Lambda was the user's choice; the role name and the
   managed-policies-only rule come from the sandbox limits.
+  The function's timeout is 10 seconds, the sandbox maximum (lowered from 30).
 - Parameters `VpcId` / `SubnetIds` were removed; `ChefBucket` / `ChefArchiveKey` were added.
   l1 still takes `VpcId`; the script fills it in from a CLI lookup. l1 was deliberately left unchanged.
 - Instance role: `AmazonS3ReadOnlyAccess` was added, so instances can download the policy archive.
@@ -128,6 +129,7 @@ can continue without drifting. Read `CLAUDE.md` first: it has the working rules 
 | CloudFormation denied in ap-southeast-2 | switched to us-east-1 |
 | Lambda role pass denied | role named `lambda_execution_role`, `CAPABILITY_NAMED_IAM` |
 | Inline role policy denied | managed policies only |
+| Sandbox warning: Lambda timeout over 10 seconds | `Timeout: 10` (was 30) in l2–l5 |
 | `cinc generate` made a nested git repo | deleted the nested `.git` |
 | ERB comment containing `%>` broke the template | reworded the comment |
 | False uptime alarm at stack creation | `DependsOn: WebAutoScalingGroup` on the health check |
